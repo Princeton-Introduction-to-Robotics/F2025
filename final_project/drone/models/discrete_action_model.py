@@ -1,8 +1,9 @@
 import torch
 import torch.nn as nn
-from torchvision.models import mobilenet_v2
+from torchvision.models import mobilenet_v2, mobilenet_v3_small
+from torchvision.models.mobilenetv2 import MobileNetV2
 from typing import Optional
-
+from pathlib import Path
 
 # Training configuration
 num_bins = 11
@@ -35,7 +36,9 @@ class DiscreteActionModel(nn.Module):
                  action_dim: int = 4,
                  num_bins: int = 11,
                  action_low: Optional[float] = -1.0,
-                 action_high: Optional[float] = 1.0
+                 action_high: Optional[float] = 1.0,
+                 v3: bool = False,
+                 width_mult: float = 1.0
                  ):
         super().__init__()
         self.action_dim = int(action_dim)
@@ -43,9 +46,45 @@ class DiscreteActionModel(nn.Module):
         self.action_low = action_low
         self.action_high = action_high
 
-        # Load MobileNetV2 backbone. When pretrained=False this will init random weights.
-        self.backbone = mobilenet_v2(weights="IMAGENET1K_V1" if pretrained else None)
-        in_feature_dim = self.backbone.classifier[1].in_features
+        # Load backbone. When pretrained=False this will init random weights.
+        if v3:
+            # MobileNetV3 Small
+            if pretrained:
+                # Try to load from local file first, fall back to downloading
+                pretrained_path = Path(__file__).parent.parent / "pretrained_weights" / "mobilenet_v3_small_imagenet.pth"
+                if pretrained_path.exists():
+                    print(f"Loading pretrained weights from: {pretrained_path}")
+                    self.backbone = mobilenet_v3_small(weights=None)
+                    self.backbone.load_state_dict(torch.load(pretrained_path, map_location='cpu'))
+                else:
+                    print("Pretrained weights not found locally, downloading...")
+                    self.backbone = mobilenet_v3_small(weights="IMAGENET1K_V1")
+            else:
+                self.backbone = mobilenet_v3_small(weights=None)
+
+            # MobileNetV3 classifier: [0] Linear(576->1024), [1] Hardswish, [2] Dropout, [3] Linear(1024->1000)
+            # Get input features from the FIRST Linear layer (feature extractor output)
+            in_feature_dim = self.backbone.classifier[0].in_features  # 576
+        else:
+            # MobileNetV2 with custom width multiplier
+            # width_mult scales the number of channels (0.5 = half size, 0.75 = 3/4 size, etc.)
+            # Pretrained weights only available for width_mult=1.0
+            if pretrained and width_mult == 1.0:
+                # Try to load from local file first, fall back to downloading
+                pretrained_path = Path(__file__).parent.parent / "pretrained_weights" / "mobilenet_v2_imagenet.pth"
+                if pretrained_path.exists():
+                    print(f"Loading pretrained weights from: {pretrained_path}")
+                    self.backbone = mobilenet_v2(weights=None)
+                    self.backbone.load_state_dict(torch.load(pretrained_path, map_location='cpu'))
+                else:
+                    print("Pretrained weights not found locally, downloading...")
+                    self.backbone = mobilenet_v2(weights="IMAGENET1K_V1")
+            else:
+                self.backbone = MobileNetV2(width_mult=width_mult)
+
+            # MobileNetV2 classifier: [0] Dropout, [1] Linear
+            in_feature_dim = self.backbone.classifier[1].in_features
+            print(f"MobileNetV2 created: width_mult={width_mult}, in_features={in_feature_dim}, pretrained={pretrained}")
 
         out_features = self.action_dim * self.num_bins
         # Replace classifier with a dropout + linear that outputs logits for all bins
@@ -111,7 +150,11 @@ class DiscreteActionModel(nn.Module):
         Returns:
             (B, A) tensor of continuous actions.
         """
-        # TODO: implement this function
+        # normalize bin indices to [0, 1]
+        norm = (bins + 0.5) / (self.num_bins)
+        # scale to [action_low, action_high]
+        continuous = norm * (self.action_high - self.action_low) + self.action_low
+        return continuous
     
     def output_to_executable_actions(self, output: torch.Tensor) -> torch.Tensor:
         """Convert model output logits to executable continuous actions.
@@ -122,4 +165,8 @@ class DiscreteActionModel(nn.Module):
         Returns:
             (B, action_dim) tensor of continuous actions.
         """
-        # TODO: implement this function
+        # find the bin with maximum logit for each action dimension
+        bins = torch.argmax(output, dim=-1)  # (B, action_dim)
+        # convert bin indices to continuous actions
+        continuous = self.bins_to_continuous(bins)
+        return continuous
